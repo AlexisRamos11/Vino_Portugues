@@ -1,0 +1,396 @@
+import warnings
+import os
+from pathlib import Path
+import contextlib
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import plotly.io as pio
+import seaborn as sns
+import streamlit as st
+import threadpoolctl
+from scipy.cluster.hierarchy import fcluster, dendrogram, linkage
+
+os.environ["SKLEARN_SKIP_THREADPOOLCTL"] = "1"
+
+threadpoolctl.threadpool_info_orig = threadpoolctl.threadpool_info
+threadpoolctl.threadpool_limits_orig = threadpoolctl.threadpool_limits
+
+
+def _safe_threadpool_info(*args, **kwargs):
+    try:
+        return threadpoolctl.threadpool_info_orig(*args, **kwargs)
+    except Exception:
+        return []
+
+
+threadpoolctl.threadpool_info = _safe_threadpool_info
+
+
+def _safe_threadpool_limits(*args, **kwargs):
+    try:
+        return threadpoolctl.threadpool_limits_orig(*args, **kwargs)
+    except Exception:
+        return contextlib.nullcontext()
+
+
+threadpoolctl.threadpool_limits = _safe_threadpool_limits
+
+# --- fin parche threadpoolctl ---
+
+from sklearn import set_config
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.manifold import TSNE
+from sklearn.metrics import silhouette_score
+from sklearn.preprocessing import StandardScaler
+
+
+random_seed = 333  # Semilla para reproducibilidad de resultados
+np.random.seed(random_seed)  # Para reproducibilidad
+
+
+@st.cache_data
+def load_data(path: str) -> pd.DataFrame:
+    return pd.read_csv(path, encoding='latin-1')
+
+
+@st.cache_data
+def scale_and_reduce(dataframe: pd.DataFrame, _numeric_cols):
+    cols = list(_numeric_cols)
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(dataframe[cols])
+    pca = PCA(n_components=2, random_state=random_seed)
+    X_pca = pca.fit_transform(X_scaled)
+    return X_scaled, X_pca
+
+
+@st.cache_data
+def compute_hierarchical_clusters(X_pca):
+    Z = linkage(X_pca, method='ward')
+    clusters = fcluster(Z, t=2, criterion='maxclust')
+    return Z, clusters
+
+
+@st.cache_data
+def compute_tsne_embedding(X_pca):
+    tsne = TSNE(n_components=2, random_state=random_seed, perplexity=30)
+    embedding = tsne.fit_transform(X_pca)
+    return embedding
+
+
+@st.cache_data
+def evaluate_kmeans(X_pca, k_values):
+    inertias = []
+    silhouettes = []
+    for k in k_values:
+        kmeans = KMeans(n_clusters=k, random_state=random_seed, n_init=10)
+        kmeans.fit(X_pca)
+        inertias.append(kmeans.inertia_)
+        silhouettes.append(silhouette_score(X_pca, kmeans.labels_))
+    return inertias, silhouettes
+
+
+@st.cache_data
+def assign_kmeans_clusters(X_pca, n_clusters):
+    kmeans = KMeans(n_clusters=n_clusters, init='k-means++', max_iter=300, random_state=random_seed)
+    clusters = kmeans.fit_predict(X_pca)
+    return clusters
+
+
+@st.cache_data
+def get_file_content(path: str) -> bytes:
+    file_path = Path(path)
+    return file_path.read_bytes()
+
+# Configuración de opciones de visualización para pandas
+pd.set_option('display.max_columns', None)  # Muestra todas las columnas
+pd.set_option('display.max_rows', 15)  # Ajusta el número de filas a mostrar
+
+# Configuraciones extras
+sns.set_style('dark')
+dark_template = pio.templates['plotly_dark'].to_plotly_json()
+dark_template['layout']['paper_bgcolor'] = 'rgba(30, 30, 30, 0.5)'
+dark_template['layout']['plot_bgcolor'] = 'rgba(30, 30, 30, 0)'
+pio.templates['plotly_dark_semi_transparent'] = go.layout.Template(dark_template)
+pio.templates.default = 'plotly_dark_semi_transparent'
+set_config(transform_output="pandas")
+set_config(display='diagram')
+warnings.filterwarnings("ignore")
+#%matplotlib inline
+
+st.sidebar.header("Navegación")
+
+#lectura de datos y descargas
+data_path = Path('winequality-red.csv')
+pdf_path = Path('Proyecto Final.pdf')
+notebook_path = Path('Proyecto_Final.ipynb')
+
+df = load_data(str(data_path)).copy()
+final_columns = df.select_dtypes(include=["number"]).columns
+
+ejercicio=st.sidebar.radio('Ir a',['Introducción','Selección de Variables','Análisis de Agrupamiento',
+                                        'Selección del Modelo','Perfilamiento','Conclusiones','Recursos y Descargas'])
+
+
+if ejercicio=='Introducción':
+    st.header('Introducción')
+    st.markdown('''
+        El Vinho Verde es un vino distintivo producido en la región noroeste de Portugal, conocida como Minho. A pesar de su nombre, que en portugués significa "vino verde", no se refiere a su color, sino a su juventud, ya que generalmente se embotella y consume poco tiempo después de su producción. Aunque es más conocido por sus versiones blancas, el Vinho Verde también cuenta con variantes tintas que poseen un carácter único y menos difundido internacionalmente. Estas variantes tintas suelen elaborarse a partir de variedades autóctonas como Vinhão, Borraçal y Amaral, ofreciendo vinos de color intenso, con acidez marcada, taninos firmes y notas frutales profundas.
+                
+
+En el caso del Vinho Verde tinto, sus características sensoriales y de calidad están fuertemente influenciadas por factores fisicoquímicos, como la acidez fija, el pH, el contenido de alcohol y los niveles de dióxido de azufre, así como por elementos relacionados con la dulzura y la estructura, como el azúcar residual y los cloruros. Estas propiedades no solo determinan la percepción gustativa del vino, sino que también inciden en su preservación y perfil aromático.
+    ''')
+    st.subheader('Objetivo')
+    st.markdown('''
+        A partir del dataset [Red Wine Quality](https://www.kaggle.com/datasets/uciml/red-wine-quality-cortez-et-al-2009) analizar y segmentar vinos tintos de
+la denominación Vinho Verde de Portugal a partir de sus propiedades
+fisicoquímicas y sensoriales, empleando técnicas de modelación no
+supervisada como K-Means y clustering jerárquico y poder identificar la
+mejor calidad de vinos.
+Para ello, se considerarán las siguientes variables:
+- **fixed acidity (Acidez fija):** La mayoría de los ácidos presentes en el
+vino son fijos o no volátiles, es decir, no se evaporan fácilmente.
+                
+- **volatile acidity (Acidez volátil):** Cantidad de ácido acético en el vino.
+En niveles altos, puede provocar un sabor desagradable similar al
+vinagre.
+- **citric acid (Ácido cítrico):** Presente en pequeñas cantidades; puede
+aportar frescura y sabor al vino.
+- **residual sugar (Azúcar residual):** Cantidad de azúcar que queda
+después de que finaliza la fermentación. Es raro encontrar vinos con
+menos de 1 g/L, y los que tienen más de 45 g/L se consideran dulces.
+- **chlorides (Cloruros):** Cantidad de sal presente en el vino.
+- **free sulfur dioxide (Dióxido de azufre libre):** Forma libre de SO₂ que
+existe en equilibrio entre SO₂ molecular (gas disuelto) y el ion bisulfito.
+Previene el crecimiento microbiano y la oxidación del vino.
+- **total sulfur dioxide (Dióxido de azufre total):** Cantidad total de SO₂
+libre y combinado. En bajas concentraciones es prácticamente
+indetectable, pero cuando el SO₂ libre supera los 50 ppm, se percibe
+en el aroma y sabor del vino.
+- **density (Densidad):** Muy cercana a la densidad del agua, dependiendo
+del porcentaje de alcohol y contenido de azúcar.
+- **pH (pH):** Indica qué tan ácido o básico es un vino, en una escala de 0
+(muy ácido) a 14 (muy básico). La mayoría de los vinos están entre 3
+y 4.
+- **sulphates (Sulfatos):** Aditivo del vino que puede contribuir a los
+niveles de SO₂, actuando como antimicrobiano y antioxidante.
+- **alcohol (Alcohol):** Porcentaje de contenido alcohólico del vino.
+- **quality (Calidad sensorial):** Variable de salida basada en datos
+sensoriales, con una puntuación entre 0 y 10.
+
+    ''')
+
+elif ejercicio=='Selección de Variables':
+    st.header('Selección de Variables')
+    st.markdown(f'''
+        Podemos observar que para esta situación contamos con una estructura del dataset {df.shape}, con los siguientes datos:
+
+    ''')
+    st.dataframe(df)
+    st.markdown('Además podemos visualizar que todas nuestras variables son numéricas con las siguiente estadísticas:')
+    st.dataframe(df.describe())
+
+    st.markdown('De mismo modo podemos observar que nuestro dataset no cuenta con valores nulos, lo que nos ayuda a no realizar mucha limpieza:')
+    st.dataframe((df.isnull().sum()).reset_index().sort_values(0,ascending=False))
+elif ejercicio=='Análisis de Agrupamiento':
+    st.header('Análisis de Agrupamiento')
+    st.markdown('Matriz de Correlación')
+    st.dataframe(df[final_columns].corr())
+
+    #matriz de correlacion
+    graf_1=plt.figure(figsize=(10, 8))
+    sns.heatmap(df[final_columns].corr(), annot=True, cmap='coolwarm', fmt=".2f", linewidths=0.5)
+    plt.title("Matriz de Correlación")
+    
+    st.pyplot(graf_1)
+
+    _, X_pca = scale_and_reduce(df, final_columns)
+    Z, hier_clusters = compute_hierarchical_clusters(X_pca)
+    tsne_embedding = compute_tsne_embedding(X_pca)
+    df_tsne_base = pd.DataFrame(tsne_embedding, columns=['tsne0', 'tsne1'])
+
+    st.subheader('Evaluación de clusters (Métricas de segmentación)')
+    st.markdown('Para este dataset se implementaron dos modelos de agrupación Kmeans y Cluster-Jerárquico.')
+    st.subheader('1. Clustering Jerárquico')
+    fig_CJ=plt.figure(figsize=(12, 6))
+    dendrogram(Z, truncate_mode='lastp', p=30, leaf_rotation=90., leaf_font_size=10., show_contracted=True)
+    plt.title("Dendrograma - Clustering Jerárquico")
+    plt.xlabel("Cluster Size")
+    plt.ylabel("Distancia")
+    st.pyplot(fig_CJ)
+    st.markdown('Se observa en el anterior gráfico el uso del Dendograma para poder identificar el número de componentes a elegir, en este caso para poder visualizar después los clusters con T-sne.')
+
+    st.markdown('Se elige el numero de clusters para el dendograma, aqui se puede obseervar que son 2, por lo que procederemos a usar cluster jerárquico con t=2.')
+    df_hier = df.copy()
+    df_hier['Cluster_Jerarquico'] = hier_clusters
+
+    st.markdown('Ahora observemos cupantos valores tenemos por cada cluster.')
+    st.dataframe(df_hier['Cluster_Jerarquico'].value_counts())
+
+    st.subheader('T-SNE para Clustering-Jerarquico')
+    df_tsne_h = df_tsne_base.copy()
+    df_tsne_h['Grupos']=df_hier['Cluster_Jerarquico'].values
+
+    #Creacion de grafico agrupado
+    fig_tsne=plt.figure(figsize=(8,6))
+    sns.scatterplot(x='tsne0', y='tsne1', data=df_tsne_h,hue='Grupos')
+    plt.title('Gráfico Agrupado T-SNE para Clustering-Jerarquico')
+    #plt.axhline(0, color='red', linestyle='--', linewidth=1)
+    plt.grid(True)
+    plt.xlabel('Componente 1')
+    plt.ylabel('Componente 2')
+    st.pyplot(fig_tsne)
+
+
+    st.subheader('2. K-Means')
+    st.markdown('Para el caso de k-means se aplicó el método del codo y silhouette para poder identificar el k-óptimo y así poder definir el número de clusters y de mismo modo se aplicó t-sne para poder visualizar los agrupamientos.')
+    k_range = tuple(range(3, 11))
+    inertias, silhouettes = evaluate_kmeans(X_pca, k_range)
+
+    # Gráfico del método del codo y silhouette
+    fig_kmeans_1=plt.figure(figsize=(15, 5))
+
+    plt.subplot(1, 2, 1)
+    plt.plot(k_range, inertias, 'bo-')
+    plt.xlabel('Número de Clusters')
+    plt.ylabel('Inercia')
+    plt.title('Método del Codo')
+    plt.grid(True)
+
+    plt.subplot(1, 2, 2)
+    plt.plot(k_range, silhouettes, 'go-')
+    plt.xlabel('Número de Clusters')
+    plt.ylabel('Puntaje Silhouette')
+    plt.title('Análisis Silhouette')
+    plt.grid(True)
+
+    plt.tight_layout()
+    st.pyplot(fig_kmeans_1)
+
+    # k óptimo (máximo silhouette)
+    optimal_k = k_range[int(np.argmax(silhouettes))]
+    st.markdown(f"\nNúmero óptimo de clusters: {optimal_k} (Silhouette={max(silhouettes):.3f})")
+
+    # Aplicamos K-Means con k óptimo
+    df_kmeans = df.copy()
+    df_kmeans['Clusters']=assign_kmeans_clusters(X_pca, optimal_k)
+
+    st.subheader('T-SNE para K-Means')
+    df_tsne_k=df_tsne_base.copy()
+    df_tsne_k['Grupos']=df_kmeans['Clusters'].values
+
+    #Creacion de grafico agrupado
+    fig_tsne_k=plt.figure(figsize=(8,6))
+    sns.scatterplot(x='tsne0', y='tsne1', data=df_tsne_k,hue='Grupos')
+    plt.title('Gráfico Agrupado T-SNE para K-Means')
+    #plt.axhline(0, color='red', linestyle='--', linewidth=1)
+    plt.grid(True)
+    plt.xlabel('Componente 1')
+    plt.ylabel('Componente 2')
+    st.pyplot(fig_tsne_k)
+
+elif ejercicio=='Selección del Modelo':
+    st.balloons()
+    st.header('Selección del Modelo')
+    st.markdown('Podemos concluir que nuestro modelo seleccionado es **Cluster-Jerarquico**')
+    st.markdown('''
+        -	Se puede elegir el número de clusters a partir del Dendograma de manera visual.
+-	Captura mejor la estructura real en el dataset debido a la dispersión en la que se encuentra.
+-	La cantidad de los vinos (el tamaño del dataset) ayuda a que se ajuste mejor al cluster jerárquico.
+-	Ofrece una mejor jerarquía de agrupamientos y captura mejor los datos de los vinos.
+
+                ''')
+
+
+
+elif ejercicio =='Perfilamiento':
+
+    st.header('Perfilamiento')
+    st.markdown('El siguiente perfilado se realizó a partir de un agrupamiento por cluster y además aplicando un criterio de promedio para poder definir que cluster es mejor.')
+    
+    _, X_pca = scale_and_reduce(df, final_columns)
+    Z, hier_clusters = compute_hierarchical_clusters(X_pca)
+    df_perfil = df.copy()
+    df_perfil['Cluster_Jerarquico'] = hier_clusters
+    perfil = df_perfil.groupby('Cluster_Jerarquico').mean(numeric_only=True)
+
+    #valores altos y bajos para cada grupo
+    for col in perfil.columns:
+        max_cluster = perfil[col].idxmax()
+        min_cluster = perfil[col].idxmin()
+        print(f"{col}: más alto en cluster {max_cluster}, más bajo en cluster {min_cluster}")
+
+
+    tabla_perfilados = {
+    "Variable": ["fixed acidity", "volatile acidity", "citric acid", "residual sugar",
+                 "chlorides", "free sulfur dioxide", "total sulfur dioxide", "density",
+                 "pH", "sulphates", "alcohol", "quality"],
+    "Cluster 1 (Alta Calidad)": [9.69, 0.4, 0.45, 2.71, 0.096, 13.24, 36.29, 0.99736, 3.22, 0.74, 10.74, 6.04],
+    "Cluster 2 (Rústicos)": [7.43, 0.61, 0.16, 2.43, 0.082, 17.59, 53.07, 0.99635, 3.37, 0.6, 10.22, 5.37],
+    "Interpretación": [
+        "Mayor frescura y estructura en Cluster 1.",
+        "Cluster 2 con notas más avinagradas y agresivas.",
+        "Mayor aporte de frescura y aromas frutales en Cluster 1.",
+        "Ligero dulzor adicional en Cluster 1, más redondez.",
+        "Mayor aporte salino y complejidad en Cluster 1.",
+        "Cluster 2 con mayor protección microbiológica.",
+        "Cluster 2 más protegido contra oxidación.",
+        "Mayor cuerpo en Cluster 1.",
+        "Cluster 2 con acidez percibida más suave.",
+        "Mayor estabilidad y estructura en Cluster 1.",
+        "Cluster 1 con más calidez alcohólica.",
+        "Mejor valoración sensorial en Cluster 1."
+        ]
+        }
+    st.dataframe(tabla_perfilados)
+
+    st.markdown('''
+        - **Cluster 1:** Se observa que para el cluster 1 podemos encontrar vinos frescos con menor acidez, mayor alcohol. Se encuentra equilibrado y con posible opción a ser el mejor cluster.
+        - **Cluster 2:** Se observa que la acidez volátil es mayor con una menor calidad sensorial y menor cuerpo.
+
+                ''')
+
+elif ejercicio == 'Conclusiones':
+    st.header('Conclusiones')
+    st.markdown('El cluster 1 nos indica un mejor agrupamiento para la caldiad sensorial, mayor cuerpo, frescura y estructura por lo cual podemos definir que la calidad del vino es excelente. Por lo tanto, el agrupamiento por el cluster 1 es el que mejor rendimiento en cuanto calidad nos podrá brindar.')
+
+elif ejercicio == 'Recursos y Descargas':
+    st.subheader("Recursos y Descargas")
+    st.markdown(
+        "Descarga el reporte y el notebook con el desarrollo completo del proyecto."
+    )
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.info("Reporte detallado (PDF)")
+        try:
+            pdf_bytes = get_file_content("Proyecto Final.pdf")
+            st.download_button(
+                label="📄 Descargar Reporte PDF",
+                data=pdf_bytes,
+                file_name="Vino Portugués Análisis.pdf",
+                mime="application/pdf",
+            )
+        except FileNotFoundError:
+            st.error("Archivo PDF no encontrado en el repositorio.")
+
+    with col2:
+        st.info("Código fuente (Jupyter Notebook)")
+        try:
+            notebook_bytes = get_file_content("Proyecto_Final.ipynb")
+            st.download_button(
+                label="📓 Descargar Notebook .ipynb",
+                data=notebook_bytes,
+                file_name="Vino_Portugues_code.ipynb",
+                mime="application/x-ipynb+json",
+            )
+        except FileNotFoundError:
+            st.error("Archivo .ipynb no encontrado en el repositorio.")
+
+
+st.sidebar.caption("Desarrollado por Juan Alexis Ramos Palacios")    
